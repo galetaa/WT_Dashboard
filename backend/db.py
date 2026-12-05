@@ -1,4 +1,6 @@
 import json
+import os
+from contextlib import contextmanager
 import sqlite3
 import time
 from pathlib import Path
@@ -53,6 +55,7 @@ CREATE TABLE IF NOT EXISTS telemetry_samples (
     map_info_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_telemetry_session ON telemetry_samples(session_id);
+CREATE INDEX IF NOT EXISTS idx_telemetry_time ON telemetry_samples(session_id,ts);
 CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id);
 CREATE TABLE IF NOT EXISTS log_import_state (
     source TEXT PRIMARY KEY,
@@ -88,6 +91,44 @@ CREATE TABLE IF NOT EXISTS session_metrics (
 """
 
 
+BOUNDS_VIEW = """
+CREATE VIEW IF NOT EXISTS session_recording_bounds AS
+SELECT id,start_ts,end_ts,my_name,end_reason,last_sample_ts,
+       MAX(start_ts,COALESCE(end_ts,last_sample_ts,start_ts)) AS effective_end_ts
+FROM (
+    SELECT s.id,s.start_ts,s.end_ts,s.my_name,s.end_reason,
+           (SELECT MAX(ts) FROM telemetry_samples WHERE session_id=s.id) AS last_sample_ts
+    FROM sessions s
+);
+"""
+
+@contextmanager
+def recording_lock():
+    """One writer lifecycle per database; the OS releases this lock on a crash."""
+    path = Path(str(DB_PATH)+".lock")
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with path.open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            if path.stat().st_size == 0:
+                stream.write(b"0");stream.flush()
+            stream.seek(0)
+            acquire=lambda:msvcrt.locking(stream.fileno(),msvcrt.LK_NBLCK,1)
+            release=lambda:(stream.seek(0),msvcrt.locking(stream.fileno(),msvcrt.LK_UNLCK,1))
+        else:
+            import fcntl
+            acquire=lambda:fcntl.flock(stream.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+            release=lambda:fcntl.flock(stream.fileno(),fcntl.LOCK_UN)
+        try:
+            acquire()
+        except OSError as error:
+            raise RuntimeError("Another dashboard is already recording to this database.") from error
+        try:
+            yield
+        finally:
+            release()
+
+
 def get_conn():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
@@ -108,13 +149,13 @@ def _migrate(conn):
     for column, sql_type in (
         ("xp", "INTEGER"), ("silver", "INTEGER"),
         ("rewards_ts", "REAL"), ("rewards_source", "TEXT"),
-        ("map_image_verified", "INTEGER NOT NULL DEFAULT 0"),
+        ("map_image_verified", "INTEGER NOT NULL DEFAULT 0"), ("end_reason", "TEXT"),
     ):
         if column not in cols:
             conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} {sql_type}")
 
     event_cols = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
-    for col in ("verb", "actor_name", "actor_vehicle", "target_name", "target_vehicle"):
+    for col in ("verb", "actor_name", "actor_vehicle", "target_name", "target_vehicle", "excluded_reason"):
         if col not in event_cols:
             conn.execute(f"ALTER TABLE events ADD COLUMN {col} TEXT")
 
@@ -123,12 +164,36 @@ def init_db():
     conn = get_conn()
     conn.executescript(SCHEMA)
     _migrate(conn)
+    conn.executescript(BOUNDS_VIEW)
     conn.commit()
     conn.close()
 
 
+def _recover_open_sessions(conn):
+    # Never use log events/rewards as a heartbeat: legacy dangling sessions may
+    # already have imported messages from later days incorrectly attached.
+    cursor = conn.execute("""UPDATE sessions
+        SET end_ts=MAX(start_ts,COALESCE((SELECT MAX(ts) FROM telemetry_samples
+                                        WHERE session_id=sessions.id),start_ts)),
+            end_reason='interrupted'
+        WHERE end_ts IS NULL""")
+    return cursor.rowcount
+
+
+def recover_open_sessions():
+    """Called once at startup, before the recorder or log importer can run."""
+    conn = get_conn()
+    try:
+        with conn:
+            return _recover_open_sessions(conn)
+    finally:
+        conn.close()
+
+
 def start_session(army: Optional[str], vehicle_type: Optional[str], map_image: bytes = None, map_image_type: str = None) -> int:
     conn = get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    _recover_open_sessions(conn)
     cur = conn.execute(
         "INSERT INTO sessions (start_ts, army, vehicle_type, map_image, map_image_type) VALUES (?, ?, ?, ?, ?)",
         (time.time(), army, vehicle_type, map_image, map_image_type),
@@ -162,7 +227,7 @@ def set_session_map_image(session_id: int, image: bytes, image_type: str):
 def end_session(session_id: int):
     conn = get_conn()
     conn.execute(
-        "UPDATE sessions SET end_ts = ? WHERE id = ?", (time.time(), session_id)
+        "UPDATE sessions SET end_ts = ?, end_reason = 'observed' WHERE id = ? AND end_ts IS NULL", (time.time(), session_id)
     )
     conn.commit()
     conn.close()
@@ -186,7 +251,7 @@ def log_event(session_id: int, kind: str, raw: dict, msg: str = None, match_time
     # CLog and the HTTP kill feed may report the same event a few seconds apart.
     if msg and conn.execute(
         """SELECT 1 FROM events WHERE session_id=? AND msg=? AND ABS(ts-?)<=4
-           AND json_extract(raw_json,'$.source')='clog' LIMIT 1""",
+           AND excluded_reason IS NULL AND json_extract(raw_json,'$.source')='clog' LIMIT 1""",
         (session_id, msg, time.time()),
     ).fetchone():
         conn.close()
@@ -257,7 +322,7 @@ def get_session_telemetry(session_id: int):
 SESSION_COLUMNS = """
     id, start_ts, end_ts, army, vehicle_type, my_name, provisional_my_name,
     (map_image IS NOT NULL) AS has_map_image, map_image_verified,
-    xp, silver, rewards_ts, rewards_source
+    xp, silver, rewards_ts, rewards_source, end_reason
 """
 
 
@@ -276,7 +341,7 @@ def get_session(session_id: int):
         f"SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?", (session_id,)
     ).fetchone()
     events = conn.execute(
-        "SELECT * FROM events WHERE session_id = ? ORDER BY id ASC", (session_id,)
+        "SELECT * FROM events WHERE session_id = ? AND excluded_reason IS NULL ORDER BY id ASC", (session_id,)
     ).fetchall()
     conn.close()
     if not session:
@@ -323,4 +388,10 @@ def get_session_export(session_id: int):
     if result is None:
         return None
     result["telemetry"] = get_session_telemetry(session_id)
+    conn = get_conn()
+    try:
+        result["excluded_events"] = [dict(row) for row in conn.execute(
+            "SELECT * FROM events WHERE session_id=? AND excluded_reason IS NOT NULL ORDER BY id",(session_id,))]
+    finally:
+        conn.close()
     return result

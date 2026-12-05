@@ -132,86 +132,107 @@ def log_directories():
             *(folder / ".game_logs" for folder in game_directories())]))
 
 
+def repair_invalid_links(conn):
+    """Detach derived links outside a recording; retain every original record."""
+    conn.execute("""UPDATE events SET excluded_reason='outside_recording_interval'
+        WHERE excluded_reason IS NULL AND json_valid(raw_json)
+          AND json_extract(raw_json,'$.source')='clog'
+          AND NOT EXISTS (SELECT 1 FROM session_recording_bounds b
+              WHERE b.id=events.session_id AND b.start_ts<=events.ts+5
+                AND b.effective_end_ts>=events.ts-3)""")
+    conn.execute("""UPDATE imported_combat_events SET session_id=NULL
+        WHERE session_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM session_recording_bounds b
+            WHERE b.id=imported_combat_events.session_id
+              AND b.start_ts<=imported_combat_events.ts+5
+              AND b.effective_end_ts>=imported_combat_events.ts-3)""")
+    conn.execute("""UPDATE battle_reward_records SET session_id=NULL
+        WHERE session_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM session_recording_bounds b
+            WHERE b.id=battle_reward_records.session_id
+              AND b.start_ts<=battle_reward_records.ts+15
+              AND ABS(b.effective_end_ts-battle_reward_records.ts)<=120)""")
+    conn.execute("""UPDATE sessions SET xp=NULL,silver=NULL,rewards_ts=NULL,rewards_source=NULL
+        WHERE rewards_source='clog_session_stats' AND NOT EXISTS (
+            SELECT 1 FROM battle_reward_records WHERE session_id=sessions.id)""")
+
+
 def attach_records(conn):
+    repair_invalid_links(conn)
+    # A NULL end time is bounded by the last telemetry sample, never by now.
+    # Snapshot all bounds once: unlinked logs can precede recording by months.
+    bounds = conn.execute("SELECT * FROM session_recording_bounds").fetchall()
     records = conn.execute("SELECT * FROM battle_reward_records WHERE session_id IS NULL ORDER BY ts").fetchall()
     for record in records:
         timestamp = record["ts"]
-        candidates = conn.execute(
-            """SELECT id, start_ts, end_ts, my_name FROM sessions
-               WHERE start_ts<=? AND COALESCE(end_ts, ?)>=?
-               ORDER BY ABS(COALESCE(end_ts, ?)-?) LIMIT 2""",
-            (timestamp + 15, time.time(), timestamp - 120, time.time(), timestamp),
-        ).fetchall()
+        candidates = sorted((s for s in bounds if s["start_ts"]<=timestamp+15
+                             and abs(s["effective_end_ts"]-timestamp)<=120),
+                            key=lambda s:abs(s["effective_end_ts"]-timestamp))[:2]
         if not candidates:
             continue
         session = candidates[0]
-        if session["end_ts"] and abs(session["end_ts"] - timestamp) > 120:
+        if len(candidates)>1 and abs(abs(candidates[0]["effective_end_ts"]-timestamp)
+                                    -abs(candidates[1]["effective_end_ts"]-timestamp))<5:
             continue
-        if len(candidates) > 1:
-            distances = [abs((item["end_ts"] or time.time()) - timestamp) for item in candidates]
-            if abs(distances[0] - distances[1]) < 5:
-                continue
         details = json.loads(record["details_json"])
         player = details.get("player")
         if player and session["my_name"] and not session["my_name"].casefold().endswith(player.casefold()):
             continue
         conn.execute("UPDATE battle_reward_records SET session_id=? WHERE source=? AND source_offset=?",
-                     (session["id"], record["source"], record["source_offset"]))
-    # Re-apply the newest observation, without summing repeated reports.
+                     (session["id"],record["source"],record["source_offset"]))
+    # Recompute from the newest valid link even when an invalid, newer link was
+    # previously displayed. Never sum repeated reports of the same battle.
     for session in conn.execute("SELECT DISTINCT session_id FROM battle_reward_records WHERE session_id IS NOT NULL").fetchall():
         record = conn.execute(
-            "SELECT * FROM battle_reward_records WHERE session_id=? ORDER BY ts DESC, source_offset DESC LIMIT 1",
-            (session[0],),
-        ).fetchone()
-        conn.execute(
-            """UPDATE sessions SET xp=?, silver=?, rewards_ts=?, rewards_source=?
-               WHERE id=? AND (rewards_ts IS NULL OR rewards_ts<=?)
-               AND (rewards_ts IS NOT ? OR xp IS NOT ? OR silver IS NOT ?)""",
-            (record["xp"], record["silver"], record["ts"], "clog_session_stats", session[0], record["ts"],
-             record["ts"], record["xp"], record["silver"]),
-        )
+            "SELECT * FROM battle_reward_records WHERE session_id=? ORDER BY ts DESC,source_offset DESC LIMIT 1",
+            (session[0],)).fetchone()
+        conn.execute("""UPDATE sessions SET xp=?,silver=?,rewards_ts=?,rewards_source='clog_session_stats'
+            WHERE id=? AND (rewards_source IS NULL OR rewards_source='clog_session_stats')
+            AND (xp IS NOT ? OR silver IS NOT ? OR rewards_ts IS NOT ? OR rewards_source IS NULL)""",
+            (record["xp"],record["silver"],record["ts"],session[0],record["xp"],record["silver"],record["ts"]))
         player = json.loads(record["details_json"]).get("player")
         if player:
-            conn.execute("UPDATE sessions SET my_name=? WHERE id=? AND my_name IS NULL", (player, session[0]))
+            conn.execute("UPDATE sessions SET my_name=? WHERE id=? AND my_name IS NULL",(player,session[0]))
     for event in conn.execute("SELECT * FROM imported_combat_events WHERE session_id IS NULL ORDER BY ts").fetchall():
-        candidates = conn.execute(
-            """SELECT id,start_ts FROM sessions WHERE start_ts<=? AND COALESCE(end_ts,?)>=?
-               ORDER BY CASE WHEN start_ts<=? THEN 0 ELSE 1 END, start_ts DESC LIMIT 1""",
-            (event["ts"]+5,time.time(),event["ts"]-3,event["ts"]),
-        ).fetchall()
+        candidates = sorted((s for s in bounds if s["start_ts"]<=event["ts"]+5
+                             and s["effective_end_ts"]>=event["ts"]-3),
+                            key=lambda s:(0 if s["start_ts"]<=event["ts"] else 1,-s["start_ts"]))
         if not candidates:
             continue
         session = candidates[0]
         existing = conn.execute("""SELECT 1 FROM events WHERE session_id=? AND msg=? AND ABS(ts-?)<=4
-                                AND COALESCE(json_extract(raw_json,'$.source'),'')<>'clog' LIMIT 1""",
-                                (session["id"],event["msg"],event["ts"])).fetchone()
+            AND excluded_reason IS NULL AND COALESCE(json_extract(raw_json,'$.source'),'')<>'clog' LIMIT 1""",
+            (session["id"],event["msg"],event["ts"])).fetchone()
         if not existing:
-            parsed = json.loads(event["parsed_json"])
-            conn.execute(
-                """INSERT INTO events(session_id,ts,match_time,kind,msg,verb,actor_name,actor_vehicle,
-                   target_name,target_vehicle,raw_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                (session["id"],event["ts"],max(0,event["ts"]-session["start_ts"]),"damage",event["msg"],
-                 parsed["verb"],parsed["actor_name"],parsed["actor_vehicle"],parsed["target_name"],
-                 parsed["target_vehicle"],json.dumps({"source":"clog","msg":event["msg"]})),
-            )
+            previous = conn.execute("""SELECT id FROM events WHERE session_id=? AND msg=? AND ts=?
+                AND json_extract(raw_json,'$.source')='clog' LIMIT 1""",
+                (session["id"],event["msg"],event["ts"])).fetchone()
+            if previous:
+                conn.execute("UPDATE events SET excluded_reason=NULL WHERE id=?",(previous[0],))
+            else:
+                parsed = json.loads(event["parsed_json"])
+                conn.execute("""INSERT INTO events(session_id,ts,match_time,kind,msg,verb,actor_name,actor_vehicle,
+                    target_name,target_vehicle,raw_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (session["id"],event["ts"],max(0,event["ts"]-session["start_ts"]),"damage",event["msg"],
+                     parsed["verb"],parsed["actor_name"],parsed["actor_vehicle"],parsed["target_name"],
+                     parsed["target_vehicle"],json.dumps({"source":"clog","msg":event["msg"]})))
         conn.execute("UPDATE imported_combat_events SET session_id=? WHERE source=? AND source_offset=?",
                      (session["id"],event["source"],event["source_offset"]))
-    # Resolve a plain local nickname to its one observed clan-decorated name.
     for session in conn.execute("SELECT id,my_name FROM sessions WHERE my_name IS NOT NULL").fetchall():
         player = session["my_name"]
-        names = {row[0] for row in conn.execute(
-            "SELECT actor_name FROM events WHERE session_id=? UNION SELECT target_name FROM events WHERE session_id=?",
-            (session["id"],session["id"]),
-        ) if row[0] and (row[0].casefold()==player.casefold() or row[0].casefold().endswith(" "+player.casefold()))}
-        if len(names) == 1 and player not in names:
-            conn.execute("UPDATE sessions SET my_name=? WHERE id=?", (next(iter(names)),session["id"]))
+        names = {row[0] for row in conn.execute("""SELECT actor_name FROM events
+            WHERE session_id=? AND excluded_reason IS NULL UNION SELECT target_name FROM events
+            WHERE session_id=? AND excluded_reason IS NULL""",(session["id"],session["id"]))
+            if row[0] and (row[0].casefold()==player.casefold() or row[0].casefold().endswith(" "+player.casefold()))}
+        if len(names)==1 and player not in names:
+            conn.execute("UPDATE sessions SET my_name=? WHERE id=?",(next(iter(names)),session["id"]))
 
 
 class RewardImporter:
     def __init__(self, directories=None):
         self.directories = directories
         self.lock = threading.Lock()
-        self.status = {"running": False, "files": 0, "processed": 0, "errors": 0, "last_sync": None}
+        self.status = {"running": False, "files": 0, "processed": 0, "errors": 0, "last_sync": None, "unmatched_rewards":0, "unmatched_events":0}
 
     def sync(self):
         with self.lock:
@@ -230,6 +251,8 @@ class RewardImporter:
                     self.status["processed"] += 1
                 with db.get_conn() as conn:
                     attach_records(conn)
+                    self.status["unmatched_rewards"] = conn.execute("SELECT COUNT(*) FROM battle_reward_records WHERE session_id IS NULL").fetchone()[0]
+                    self.status["unmatched_events"] = conn.execute("SELECT COUNT(*) FROM imported_combat_events WHERE session_id IS NULL").fetchone()[0]
                 conn.close()
             finally:
                 self.status.update(running=False, last_sync=time.time())

@@ -54,19 +54,21 @@ ASSET_VERSION = str(int(time.time()))
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    db.init_db()
-    task = asyncio.create_task(poller.run())
-    enrichment_task = asyncio.create_task(enrich_history())
-    try:
-        yield
-    finally:
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
-        enrichment_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await enrichment_task
-        await asyncio.to_thread(sync_history)
+    with db.recording_lock():
+        db.init_db()
+        db.recover_open_sessions()
+        task = asyncio.create_task(poller.run())
+        enrichment_task = asyncio.create_task(enrich_history())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            enrichment_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await enrichment_task
+            await asyncio.to_thread(sync_history)
 
 
 app = FastAPI(lifespan=lifespan)

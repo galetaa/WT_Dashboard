@@ -114,6 +114,18 @@ stop the old dashboard cleanly, back up its database and copy it to the intended
 destination. Do not overwrite a destination database containing other battles:
 copying does not merge them. Updates preserve the per-user database.
 
+After a crash, reboot or forced shutdown, unfinished recordings are recovered
+at the last saved telemetry timestamp and labelled **Interrupted recording**.
+Their idle time is never added to the battle total, including before recovery.
+The real match may have continued after recording stopped, so this is the
+observed portion, not an inferred full match duration.
+
+Imported log events and rewards must fit a recording's observed time bounds.
+Incorrect older associations are detached automatically; their source records
+are retained. Excluded event projections remain available under
+`excluded_events` in the battle JSON export, and the UI reports unlinked log
+results instead of attaching them to a stale recording.
+
 The importer checks the running game's installation and Steam libraries for
 `.game_logs`. If XP/SL is missing, set `WT_LOG_DIR` to that folder explicitly:
 

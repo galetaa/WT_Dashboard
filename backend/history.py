@@ -242,11 +242,12 @@ def analyze_session(session_id, include_routes=True):
                     parameter.pop("sum",None)
         end_time = session["end_ts"] or last_time
         summary = {
-            "version": 4,
+            "version": 5,
             "player": player, "outcome": outcome,
-            "end_ts": session["end_ts"], "reward_revision": reward_revision(rewards),
+            "end_ts": session["end_ts"], "end_reason":session.get("end_reason"), "reward_revision": reward_revision(rewards),
             "duration_s": max(0, end_time-session["start_ts"]),
             "sample_count": sample_count, "event_count": len(events), "sample_id": sample_id,
+            "excluded_event_count":conn.execute("SELECT COUNT(*) FROM events WHERE session_id=? AND excluded_reason IS NOT NULL",(session_id,)).fetchone()[0],
             "kills": kills, "deaths": deaths,
             "distance_m": sum(vehicle["distance_m"] for vehicle in vehicles.values()),
             "position_samples": valid_position_count, "spectator_samples":spectator_samples,
@@ -268,11 +269,12 @@ def ensure_metrics(session_id):
     try:
         row = conn.execute("SELECT summary_json,sample_id,event_count FROM session_metrics WHERE session_id=?", (session_id,)).fetchone()
         sample_id = conn.execute("SELECT COALESCE(MAX(id),0) FROM telemetry_samples WHERE session_id=?", (session_id,)).fetchone()[0]
-        event_count = conn.execute("SELECT COUNT(*) FROM events WHERE session_id=?", (session_id,)).fetchone()[0]
-        player_row = conn.execute("SELECT COALESCE(my_name,provisional_my_name),end_ts FROM sessions WHERE id=?", (session_id,)).fetchone()
+        event_count = conn.execute("SELECT COUNT(*) FROM events WHERE session_id=? AND excluded_reason IS NULL", (session_id,)).fetchone()[0]
+        player_row = conn.execute("SELECT COALESCE(my_name,provisional_my_name),end_ts,end_reason FROM sessions WHERE id=?", (session_id,)).fetchone()
         if row and row[1] == sample_id and row[2] == event_count:
             cached = json.loads(row[0])
-            if (cached.get("version") == 4 and cached.get("player") == player_row[0] and cached.get("end_ts") == player_row[1]
+            if (cached.get("version") == 5 and cached.get("player") == player_row[0] and cached.get("end_ts") == player_row[1]
+                    and cached.get("end_reason") == player_row[2]
                     and cached.get("reward_revision") == reward_revision(reward_details(conn, session_id))):
                 return
         summary = analyze_session(session_id, include_routes=False)
@@ -301,8 +303,13 @@ def list_history(hours=None, today=False, limit=50, offset=0, now=None):
         cutoff = now - hours*3600
     conn = db.get_conn()
     try:
-        where, params = ("WHERE COALESCE(end_ts,start_ts)>=?", [cutoff]) if cutoff is not None else ("", [])
-        rows = conn.execute(f"SELECT {db.SESSION_COLUMNS} FROM sessions {where} ORDER BY COALESCE(end_ts,start_ts) DESC", params).fetchall()
+        where, params = ("WHERE effective_end_ts>=?", [cutoff]) if cutoff is not None else ("", [])
+        rows = conn.execute(f"""WITH bounded AS (
+            SELECT {db.SESSION_COLUMNS},
+                   MAX(start_ts,COALESCE(end_ts,(SELECT MAX(ts) FROM telemetry_samples
+                       WHERE session_id=sessions.id),start_ts)) AS effective_end_ts
+            FROM sessions)
+            SELECT * FROM bounded {where} ORDER BY effective_end_ts DESC,id DESC""",params).fetchall()
         metrics = {row[0]: json.loads(row[1]) for row in conn.execute("SELECT session_id,summary_json FROM session_metrics")}
     finally:
         conn.close()
@@ -321,7 +328,8 @@ def list_history(hours=None, today=False, limit=50, offset=0, now=None):
         "xp_battles": len(xp_values), "silver_battles": len(silver_values),
         "wins": sum(summary["outcome"] == "success" for summary in summaries),
         "losses": sum(summary["outcome"] == "fail" for summary in summaries),
-        "duration_s": sum(max(0, (battle["end_ts"] or now)-battle["start_ts"]) for battle in battles),
+        "duration_s": sum(max(0, battle["effective_end_ts"]-battle["start_ts"]) for battle in battles),
+        "interrupted_battles":sum(battle.get("end_reason")=="interrupted" for battle in battles),
         "distance_m": sum(summary["distance_m"] for summary in summaries),
         "kills": sum(summary["kills"] for summary in known_events) if known_events else None,
         "deaths": sum(summary["deaths"] for summary in known_events) if known_events else None,

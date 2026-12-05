@@ -53,3 +53,5 @@ body[data-view="history"] #topbar .status{margin-left:auto}
 @media(max-width:600px){.kill-list{grid-template-columns:minmax(0,1fr)}}
 
 .battle-layout{align-items:start}
+
+.result-pill.interrupted{color:#efc27f;border-color:#665332;background:#292319}

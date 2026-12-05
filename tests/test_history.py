@@ -68,7 +68,7 @@ class HistoryTests(unittest.TestCase):
         # Raw records remain available for inspection and re-analysis.
         self.assertEqual(len(db.get_session_telemetry(1)),6)
         self.assertEqual(json.loads(db.get_session_telemetry(1)[2]["map_obj_json"])[0]["color[]"],blue)
-        old_cache = dict(data["summary"],version=3,distance_m=999)
+        old_cache = dict(data["summary"],version=4,distance_m=999)
         conn = db.get_conn()
         with conn:
             conn.execute("INSERT INTO session_metrics VALUES (?,?,?,?)",
@@ -76,7 +76,7 @@ class HistoryTests(unittest.TestCase):
         conn.close()
         history.ensure_metrics(1)
         refreshed = history.list_history(now=1150)["battles"][0]["summary"]
-        self.assertEqual(refreshed["version"],4)
+        self.assertEqual(refreshed["version"],5)
         self.assertAlmostEqual(refreshed["distance_m"],20)
         self.assertEqual(refreshed["spectator_samples"],2)
 
@@ -114,6 +114,26 @@ class HistoryTests(unittest.TestCase):
         all_time = history.list_history(now=1150)
         self.assertEqual(all_time["totals"]["silver"],-20)
         self.assertEqual(all_time["totals"]["xp_battles"],1)
+
+    def test_dangling_session_does_not_accumulate_idle_days(self):
+        conn = db.get_conn()
+        with conn:
+            conn.execute("UPDATE sessions SET end_ts=NULL WHERE id=1")
+        conn.close()
+        self.sample(1001,"tankModels/germ_jaguar_2",.1)
+        self.sample(1050,"tankModels/germ_jaguar_2",.2)
+        for now in (200000,500000):
+            data = history.list_history(now=now)
+            self.assertEqual(data["totals"]["duration_s"],750)
+            self.assertEqual(data["battles"][0]["effective_end_ts"],1050)
+        self.assertEqual(history.list_history(hours=24,now=200000)["total"],0)
+
+    def test_empty_open_session_has_zero_observed_duration(self):
+        conn = db.get_conn()
+        with conn:
+            conn.execute("UPDATE sessions SET end_ts=NULL WHERE id=1")
+        conn.close()
+        self.assertEqual(history.list_history(now=500000)["totals"]["duration_s"],700)
 
     def test_metric_cache_refreshes_when_reward_details_change(self):
         self.sample(1001,"tankModels/germ_jaguar_2",0.1)

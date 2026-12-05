@@ -91,6 +91,20 @@ class BattlePersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(export["session"]["end_ts"])
         self.assertEqual(len(await main.get_sessions()), 1)
 
+    async def test_startup_recovers_old_capture_before_recording_a_new_one(self):
+        db.init_db()
+        conn=db.get_conn()
+        with conn:
+            conn.execute("INSERT INTO sessions(id,start_ts) VALUES (1,1000)")
+            conn.execute("INSERT INTO telemetry_samples(session_id,ts) VALUES (1,1050)")
+        conn.close()
+        async with main.lifespan(main.app):
+            await self.wait_for(lambda:self.tracker._session_id is not None)
+            self.assertNotEqual(self.tracker._session_id,1)
+            old=db.get_session(1)['session']
+            self.assertEqual(old['end_ts'],1050)
+            self.assertEqual(old['end_reason'],'interrupted')
+
     async def test_disconnect_closes_battle_but_brief_outage_does_not_split_it(self):
         async with main.lifespan(main.app):
             await self.wait_for(self.recorded)

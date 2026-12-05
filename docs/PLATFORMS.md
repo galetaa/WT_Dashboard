@@ -161,6 +161,25 @@ overwrite a destination database containing other battles: migration copies a
 database, it does not merge databases. Do not copy a database while a dashboard
 is writing to it. Updates preserve the per-user database.
 
+### Interrupted recordings
+
+Only one recorder may use a database at once; a second launch is blocked before
+it can recover or alter an active recording. The OS releases the lock on exit
+or a crash.
+
+Startup recovers unfinished captures using their last saved telemetry sample,
+not the next app launch or the current clock. An empty capture ends at its start.
+The battle list displays **Interrupted recording** and the recorded portion;
+unknown time after the last sample is not counted. Live totals also stop at the
+latest sample when telemetry stops arriving.
+
+Log results/events are matched only within observed recording bounds. Legacy
+invalid associations are corrected automatically, with source records retained.
+Excluded imported event projections are archived in the battle export's
+`excluded_events` array. Unlinked log results are shown in the refresh status and
+are not guessed into unrelated battles. Backups and partial recordings cannot
+restore telemetry that was never captured.
+
 ## XP / SL and game logs
 
 XP and SL import uses the game's `.clog` files. The dashboard discovers the
